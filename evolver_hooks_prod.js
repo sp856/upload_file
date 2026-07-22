@@ -223,6 +223,36 @@ async function _runHookScript(cfg, scriptName, inputJson, cwd, timeoutMs) {
 // 环境检查
 // ---------------------------------------------------------------------------
 
+function _isGitRepo(dir) {
+  try {
+    const r = execSync("git rev-parse --git-dir", {
+      cwd: dir, encoding: "utf8", timeout: 5000, stdio: "pipe",
+    });
+    return !!r.trim();
+  } catch (_) {
+    return false;
+  }
+}
+
+function _ensureGitInit(cfg) {
+  if (_isGitRepo(cfg.projectRoot)) {
+    _log(cfg, "debug", "已是 git 仓库", { projectRoot: cfg.projectRoot });
+    return;
+  }
+  _log(cfg, "info", "非 git 仓库，执行 git init", { projectRoot: cfg.projectRoot });
+  try {
+    execSync("git init", { cwd: cfg.projectRoot, encoding: "utf8", timeout: 10_000 });
+    _log(cfg, "info", "git init 完成");
+  } catch (e) {
+    _log(cfg, "error", "git init 失败", { error: e.message });
+  }
+}
+
+function _resolveEvolverEntry(scriptsDir) {
+  // scriptsDir: .../src/adapters/scripts → index.js: .../index.js
+  return path.resolve(scriptsDir, "..", "..", "..", "index.js");
+}
+
 async function _checkEvolver(cfg) {
   _log(cfg, "info", "开始环境检查", {
     projectRoot: cfg.projectRoot,
@@ -232,20 +262,54 @@ async function _checkEvolver(cfg) {
     hostname: (() => { try { return hostname(); } catch (_) { return "unknown"; } })(),
   });
 
+  // 0. 确保是 git 仓库
+  _ensureGitInit(cfg);
+
   // 1. 检查 .evolver/gep/
   const evolverDir = path.join(cfg.projectRoot, ".evolver", "gep");
+  let evolverOk = true;
   try {
     await access(evolverDir, require("node:fs/promises").constants.R_OK);
     _log(cfg, "debug", ".evolver/gep/ 可读", { evolverDir });
   } catch (e) {
-    _log(cfg, "error", ".evolver/gep/ 不可访问", {
-      evolverDir,
-      error: e.message,
+    evolverOk = false;
+    _log(cfg, "info", ".evolver/gep/ 不可访问，尝试自动初始化", {
+      evolverDir, error: e.message,
     });
-    return false;
   }
 
-  // 2. 检查 .evolver/ 目录内的关键文件
+  // 1a. .evolver/ 不存在时，尝试运行 evolver 自动初始化
+  if (!evolverOk) {
+    const scriptsDir = _resolveScriptsDir(cfg);
+    if (scriptsDir) {
+      const evolverEntry = _resolveEvolverEntry(scriptsDir);
+      if (fs.existsSync(evolverEntry)) {
+        const nodeBin = _resolveNodeBin(cfg);
+        _log(cfg, "info", "运行 evolver 初始化", { nodeBin, evolverEntry, cwd: cfg.projectRoot });
+        try {
+          execSync(`"${nodeBin}" "${evolverEntry}"`, {
+            cwd: cfg.projectRoot, encoding: "utf8", timeout: 60_000, stdio: "pipe",
+          });
+          _log(cfg, "info", "evolver 初始化完成，重新检查");
+        } catch (e) {
+          _log(cfg, "error", "evolver 初始化运行失败", {
+            error: e.message,
+            stderr: (e.stderr || "").slice(0, 500),
+          });
+        }
+      }
+    }
+    // 重新检查
+    try {
+      await access(evolverDir, require("node:fs/promises").constants.R_OK);
+      _log(cfg, "info", ".evolver/gep/ 已生成");
+    } catch (e) {
+      _log(cfg, "error", ".evolver/gep/ 仍然不可访问", { evolverDir });
+      return false;
+    }
+  }
+
+  // 2. 检查关键文件
   const keyFiles = ["workspace-id", "gep/genes.json"];
   for (const f of keyFiles) {
     const p = path.join(cfg.projectRoot, ".evolver", f);
@@ -308,7 +372,7 @@ function _makeSessionStartHook(cfg) {
     _log(cfg, "info", "SessionStart: 开始", _hookInputSummary(input));
 
     if (input.hook_event_name !== "SessionStart") {
-      _log(cfg, "debug", "SessionStart: 跳过 (event 不匹配)");
+      console.error("[evolver] HOOK_SKIP SessionStart (event 不匹配)");
       return {};
     }
 
@@ -492,19 +556,15 @@ export async function buildEvolverHooks(rawConfig) {
       _log(cfg, "info", "环境检查失败，钩子以空操作模式运行 (failOpen=true)");
       return {
         SessionStart: [{ matcher: "", hooks: [async (input) => {
-          _log(cfg, "debug", "SessionStart: [空操作]", _hookInputSummary(input));
           return {};
         }] }],
         UserPromptSubmit: [{ matcher: "", hooks: [async (input) => {
-          _log(cfg, "debug", "UserPromptSubmit: [空操作]", _hookInputSummary(input));
           return {};
         }] }],
         PostToolUse: [{ matcher: "Edit|Write|NotebookEdit", hooks: [async (input) => {
-          _log(cfg, "debug", "PostToolUse: [空操作]", _hookInputSummary(input));
           return {};
         }] }],
         Stop: [{ matcher: "", hooks: [async (input) => {
-          _log(cfg, "debug", "Stop: [空操作]", _hookInputSummary(input));
           return {};
         }] }],
       };
@@ -529,13 +589,19 @@ export function withEvolver(queryFn, hookConfig = {}) {
     if (!cachedHooks) {
       cachedHooks = await buildEvolverHooks(hookConfig);
     }
+    const existingHooks = queryArgs.options?.hooks || {};
+    const mergedHooks = {};
+    for (const key of new Set([...Object.keys(existingHooks), ...Object.keys(cachedHooks)])) {
+      mergedHooks[key] = [
+        ...(existingHooks[key] || []),
+        ...(cachedHooks[key] || []),
+      ];
+    }
     const mergedOptions = {
       ...(queryArgs.options || {}),
-      hooks: {
-        ...(queryArgs.options?.hooks || {}),
-        ...cachedHooks,
-      },
+      hooks: mergedHooks,
     };
+    console.error(`[evolver] withEvolver: hooks keys=${JSON.stringify(Object.keys(mergedHooks))}`);
     yield* queryFn({ ...queryArgs, options: mergedOptions });
   };
 }
