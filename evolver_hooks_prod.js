@@ -426,7 +426,13 @@ function _makePostToolUseHook(cfg) {
 
     const output = await _runHookScript(
       cfg, "evolver-signal-detect.js",
-      null,
+      {
+        session_id: input.session_id,
+        tool_name: input.tool_name,
+        tool_use_id: input.tool_use_id,
+        tool_input: input.tool_input,
+        tool_response: input.tool_response,
+      },
       input.cwd || cfg.projectRoot,
       cfg.signalTimeout
     );
@@ -436,19 +442,33 @@ function _makePostToolUseHook(cfg) {
       return {};
     }
 
+    // evolver-signal-detect.js 输出是 JSON：{"additional_context": "...", "additionalContext": "..."}
+    // 解析后取消息正文；空对象（无信号）则跳过注入；非 JSON（旧脚本纯文本）按整体处理
+    let text = null;
+    try {
+      const parsed = JSON.parse(output);
+      text = parsed.additionalContext || parsed.additional_context || null;
+    } catch (_) {
+      text = output;
+    }
+    if (!text) {
+      _log(cfg, "debug", "PostToolUse: 无信号，跳过注入");
+      return {};
+    }
+
     // 检查是否检测到信号
     const signalPattern = /log_error|perf_bottleneck|capability_gap|test_failure|deployment_issue|user_feature_request/i;
-    const hasSignal = signalPattern.test(output);
+    const hasSignal = signalPattern.test(text);
     _log(cfg, hasSignal ? "info" : "debug", "PostToolUse: 完成", {
       tool: input.tool_name,
       hasSignal,
-      outputLen: output.length,
+      outputLen: text.length,
     });
 
     return {
       hookSpecificOutput: {
         hookEventName: "PostToolUse",
-        additionalContext: output,
+        additionalContext: text,
       },
     };
   };
